@@ -1,0 +1,756 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stargazer Lily Point Cloud</title>
+<style>
+  /* One visual world: a lit bouquet on black. Full-bleed canvas, one quiet caption. */
+  :root{
+    --night:#000; --petal:#e2356a; --margin:#fdeef2; --leaf:#3f7a2c; --caption:#8f7d85;
+    --body-font:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    color-scheme:dark;
+  }
+  html,body{height:100%;margin:0;background:var(--night);color:var(--margin);overflow:hidden}
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+  #stage{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+  .caption{position:fixed;left:16px;right:16px;bottom:14px;margin:0;font:12px/1.4 var(--body-font);
+    letter-spacing:.04em;color:var(--caption);pointer-events:none;transition:opacity 1.2s ease}
+  .caption.is-quiet{opacity:.35}
+  .fallback{position:fixed;inset:0;display:grid;place-items:center;margin:0;padding:16px;
+    font:15px/1.5 var(--body-font);color:var(--margin);text-align:center}
+  .fallback[hidden]{display:none}
+</style>
+<canvas id="stage" role="img" aria-label="A bouquet of pink stargazer lilies drawn as a cloud of glowing grains, swaying slowly on a black background"></canvas>
+<p class="caption" id="caption">Move or drag to turn the bouquet. Space pauses.</p>
+<p class="fallback" id="fallback" hidden>This flower is drawn with WebGL, which this browser has switched off. Open the page in a browser with WebGL turned on to see it.</p>
+
+<script>
+'use strict';
+
+/* ══════════════════════════════════════════════════════════════════════════
+   1. CONFIG — every part and layer has its own switch, so any piece can be
+      turned off (or rolled back) without touching the rest.
+   ══════════════════════════════════════════════════════════════════════════ */
+const CONFIG = {
+  seed: 20261204,
+  density: 1,            // grain count multiplier: 0.5 is lighter, 1.5 is denser
+  parts: {               // geometry builders (section 6)
+    stems: true, leaves: true, buds: true, fadedBloom: true,
+    blooms: true, stamens: true, freckles: true, fringe: true, threads: true,
+  },
+  layers: { grains: true, threads: true, fringe: true },   // draw passes (section 8)
+  motion: { breeze: 1, autoTurn: 1, pointerTurn: 1 },      // 0 switches each one off
+  camera: { distance: 7, halfHeight: 2.26, fitWidth: 2.0, lookY: 0.0 },
+  light: [-0.42, 0.58, 0.70],
+  grainSize: 2.45,       // px at a 900px-tall view
+  palette: {
+    heart: [0.74, 0.03, 0.20], flush: [0.91, 0.12, 0.37], blush: [0.97, 0.43, 0.61],
+    margin: [1.00, 0.93, 0.95], rib: [0.52, 0.02, 0.15], freckle: [0.42, 0.01, 0.13],
+    throat: [0.91, 0.86, 0.22], throatDeep: [0.52, 0.66, 0.20],
+    backBody: [0.93, 0.61, 0.72], backRib: [0.62, 0.70, 0.38],
+    filamentLow: [0.78, 0.88, 0.45], filamentHigh: [0.96, 0.92, 0.60],
+    pollenDark: [0.56, 0.20, 0.04], pollenBright: [0.97, 0.57, 0.14],
+    styleLow: [0.64, 0.80, 0.40], styleHigh: [0.80, 0.87, 0.50], stigma: [0.44, 0.52, 0.20],
+    budGreen: [0.29, 0.50, 0.17], budGold: [0.85, 0.84, 0.33], budBlush: [0.94, 0.62, 0.67], budSeam: [0.22, 0.36, 0.11],
+    leafDeep: [0.07, 0.25, 0.08], leafMid: [0.21, 0.45, 0.14], leafVein: [0.50, 0.68, 0.30], leafBack: [0.27, 0.41, 0.22],
+    stem: [0.23, 0.44, 0.15], stemFoot: [0.20, 0.30, 0.13],
+    fadedCore: [0.89, 0.77, 0.33], fadedBody: [0.80, 0.47, 0.52], fadedEdge: [0.97, 0.89, 0.79], fadedTip: [0.56, 0.37, 0.20],
+    hairRoot: [0.98, 0.79, 0.86], hairTip: [1.00, 0.97, 0.98],
+    hairLeafRoot: [0.42, 0.60, 0.28], hairLeafTip: [0.74, 0.84, 0.58],
+    hairFadedRoot: [0.95, 0.86, 0.60], hairFadedTip: [1.00, 0.97, 0.88],
+    thread: [0.86, 0.83, 0.83],
+  },
+};
+
+/* ══════════════════════════════════════════════════════════════════════════
+   2. BOUQUET — what grows where. Delete or comment out a line to remove that
+      piece; each entry is built on its own.
+   ══════════════════════════════════════════════════════════════════════════ */
+const STALK = [[0.12, -3.25, -0.55], [-0.16, -1.75, -0.62], [0.24, -0.35, -0.56], [0.04, 0.85, -0.50]];
+const FOOT = [[0.70, -6.60, -0.45], [0.55, -5.40, -0.48], [0.31, -4.25, -0.50], STALK[0]];   // only seen on tall screens
+const BOUQUET = [
+  { part: 'stems',      path: FOOT, r0: 0.058, r1: 0.052, grains: 6500, tone: 'foot' },
+  { part: 'stems',      path: STALK, r0: 0.052, r1: 0.030, grains: 7000, tone: 'stalk' },
+  { part: 'leaves',     stem: FOOT, stalkT: 0.40, toward: [-0.85, 0.40, 0.25], size: 1.30, droop: 0.90, roll: 0.2 },
+  { part: 'leaves',     stem: FOOT, stalkT: 0.72, toward: [0.90, 0.35, 0.20], size: 1.25, droop: 0.85, roll: -0.3 },
+  { part: 'leaves',     stalkT: 0.24, toward: [-0.86, 0.38, 0.34], size: 1.30, droop: 0.95, roll: 0.3 },
+  { part: 'leaves',     stalkT: 0.30, toward: [0.90, 0.40, 0.24], size: 1.22, droop: 0.80, roll: -0.2 },
+  { part: 'leaves',     stalkT: 0.38, toward: [-0.72, 0.52, -0.40], size: 1.10, droop: 0.60, roll: 0.5 },
+  { part: 'leaves',     stalkT: 0.46, toward: [0.84, 0.44, -0.30], size: 1.12, droop: 0.70, roll: -0.4 },
+  { part: 'leaves',     stalkT: 0.58, toward: [-0.94, 0.30, -0.16], size: 1.05, droop: 0.55, roll: 0.2 },
+  { part: 'leaves',     stalkT: 0.72, toward: [0.92, 0.36, -0.20], size: 1.00, droop: 0.50, roll: -0.3 },
+  { part: 'leaves',     stalkT: 0.90, toward: [-0.60, 0.74, -0.30], size: 0.85, droop: 0.35, roll: 0.3 },
+  { part: 'buds',       at: [0.20, 1.16, -0.34], facing: [0.14, 0.95, 0.24], size: 0.78, ripeness: 0.85, stalkT: 0.97 },
+  { part: 'buds',       at: [-0.38, 1.42, -0.50], facing: [-0.36, 0.90, 0.08], size: 0.50, ripeness: 0.10, stalkT: 1.00 },
+  { part: 'fadedBloom', at: [-1.00, -1.00, -0.20], facing: [-0.40, -0.88, 0.20], size: 0.92, stalkT: 0.52 },
+  { part: 'blooms',     at: [-0.62, 0.44, 0.22], facing: [-0.18, 0.12, 0.97], size: 1.42, stalkT: 0.80 },
+  { part: 'blooms',     at: [0.88, 0.96, -0.10], facing: [0.66, 0.30, 0.69], size: 1.26, stalkT: 0.92 },
+  { part: 'blooms',     at: [0.56, -0.96, 0.16], facing: [0.30, -0.46, 0.83], size: 1.32, stalkT: 0.62 },
+  { part: 'threads',    count: 5200, slab: 0.026, minSpan: 0.28, maxSpan: 1.45 },   // keep last: strung between what grew
+];
+
+/* ══════════════════════════════════════════════════════════════════════════
+   3. KIT — small maths helpers shared by everything below.
+   ══════════════════════════════════════════════════════════════════════════ */
+const TAU = Math.PI * 2;
+const sat = x => (x < 0 ? 0 : x > 1 ? 1 : x);
+const lerp = (a, b, t) => a + (b - a) * t;
+const ramp = (lo, hi, x) => { const t = sat((x - lo) / (hi - lo)); return t * t * (3 - 2 * t); };
+const V3 = {
+  sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+  along: (a, d, k) => [a[0] + d[0] * k, a[1] + d[1] * k, a[2] + d[2] * k],
+  scale: (a, k) => [a[0] * k, a[1] * k, a[2] * k],
+  dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+  len: a => Math.hypot(a[0], a[1], a[2]),
+  unit: a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; },
+  mix: (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t],
+};
+
+function makeRng(seed) {                       // mulberry32: repeatable, so the same bouquet grows every time
+  let a = seed >>> 0;
+  const next = () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return { next, range: (lo, hi) => lo + (hi - lo) * next(), sign: () => (next() < 0.5 ? -1 : 1) };
+}
+
+function cellRand(i, j, salt) {                // stable random number for a grid cell
+  let h = (Math.imul(i, 374761393) + Math.imul(j, 668265263) + Math.imul(salt, 362437)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+function bezier(c, t) {                        // quadratic (3 points) or cubic (4 points), any dimension
+  const m = 1 - t, out = [], dim = c[0].length;
+  if (c.length === 3) {
+    const a = m * m, b = 2 * m * t, d = t * t;
+    for (let k = 0; k < dim; k++) out.push(a * c[0][k] + b * c[1][k] + d * c[2][k]);
+  } else {
+    const a = m * m * m, b = 3 * m * m * t, d = 3 * m * t * t, e = t * t * t;
+    for (let k = 0; k < dim; k++) out.push(a * c[0][k] + b * c[1][k] + d * c[2][k] + e * c[3][k]);
+  }
+  return out;
+}
+
+function makeCdf(weights) {                    // weighted picker over [0,1]; weights sit on evenly spaced nodes
+  const n = weights.length - 1, sum = new Float64Array(n + 1);
+  for (let i = 1; i <= n; i++) sum[i] = sum[i - 1] + (weights[i - 1] + weights[i]) * 0.5;
+  return r => {
+    const target = r * sum[n];
+    let lo = 0, hi = n;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (sum[mid] <= target) lo = mid; else hi = mid; }
+    const span = sum[hi] - sum[lo];
+    return (lo + (span > 0 ? (target - sum[lo]) / span : 0)) / n;
+  };
+}
+
+function makeSpace(origin, axis) {             // a flower's own coordinates: z runs along the way it faces
+  const z = V3.unit(axis), ref = Math.abs(z[1]) < 0.94 ? [0, 1, 0] : [1, 0, 0];
+  const x = V3.unit(V3.cross(ref, z)), y = V3.cross(z, x);
+  return {
+    point: p => [origin[0] + x[0] * p[0] + y[0] * p[1] + z[0] * p[2],
+                 origin[1] + x[1] * p[0] + y[1] * p[1] + z[1] * p[2],
+                 origin[2] + x[2] * p[0] + y[2] * p[1] + z[2] * p[2]],
+    vector: p => [x[0] * p[0] + y[0] * p[1] + z[0] * p[2],
+                  x[1] * p[0] + y[1] * p[1] + z[1] * p[2],
+                  x[2] * p[0] + y[2] * p[1] + z[2] * p[2]],
+    skyward: [x[1], y[1], z[1]],               // world "up", as seen from inside this space
+  };
+}
+const WORLD = { point: p => p, vector: v => v, skyward: [0, 1, 0] };
+
+/* ══════════════════════════════════════════════════════════════════════════
+   4. STORE — growable vertex lists. One layout for all three layers:
+      position(3) direction(3) colourA(3) colourB(3) seed(1) extra(1)
+   ══════════════════════════════════════════════════════════════════════════ */
+const STRIDE = 14;
+function makeStore() {
+  let data = new Float32Array(STRIDE * 65536), n = 0;
+  return {
+    put(p, d, ca, cb, seed, extra) {
+      if (n + STRIDE > data.length) { const bigger = new Float32Array(data.length * 2); bigger.set(data); data = bigger; }
+      data[n++] = p[0]; data[n++] = p[1]; data[n++] = p[2];
+      data[n++] = d[0]; data[n++] = d[1]; data[n++] = d[2];
+      data[n++] = ca[0]; data[n++] = ca[1]; data[n++] = ca[2];
+      data[n++] = cb[0]; data[n++] = cb[1]; data[n++] = cb[2];
+      data[n++] = seed; data[n++] = extra;
+    },
+    get count() { return n / STRIDE; },
+    view() { return data.subarray(0, n); },
+  };
+}
+const grainTone = rng => rng.range(0.84, 1.14) * (rng.next() < 0.035 ? 1.5 : 1);   // a few grains catch the light
+const grainSize = rng => rng.range(0.82, 1.22);
+
+/* ══════════════════════════════════════════════════════════════════════════
+   5. SURFACES — two reusable shapes. A ribbon makes petals and leaves;
+      a tube makes stems, filaments and buds.
+   ══════════════════════════════════════════════════════════════════════════ */
+function makeRibbon({ spine, side, halfWidth, relief, twist, steps = 80 }) {
+  const n = steps, P = [], B = [], N = [], speed = [];
+  for (let i = 0; i <= n; i++) P.push(spine(i / n));
+  for (let i = 0; i <= n; i++) {
+    const lo = Math.max(0, i - 1), hi = Math.min(n, i + 1), d = V3.sub(P[hi], P[lo]);
+    speed.push(V3.len(d) * n / (hi - lo));
+    const t = V3.unit(d);
+    const b0 = V3.unit(V3.along(side, t, -V3.dot(side, t)));   // across the ribbon
+    const n0 = V3.cross(t, b0);                                // out of its upper face
+    const ang = twist ? twist(i / n) : 0, c = Math.cos(ang), s = Math.sin(ang);
+    B.push([b0[0] * c + n0[0] * s, b0[1] * c + n0[1] * s, b0[2] * c + n0[2] * s]);
+    N.push([n0[0] * c - b0[0] * s, n0[1] * c - b0[1] * s, n0[2] * c - b0[2] * s]);
+  }
+  let length = 0;
+  for (let i = 1; i <= n; i++) length += V3.len(V3.sub(P[i], P[i - 1]));
+
+  function at(s, v) {
+    const sc = sat(s), f = sc * n, i = Math.min(n - 1, f | 0), j = i + 1, k = f - i;
+    const w = halfWidth(sc), lat = v * w, h = relief ? relief(sc, v, w) : 0;
+    return [
+      lerp(P[i][0], P[j][0], k) + lerp(B[i][0], B[j][0], k) * lat + lerp(N[i][0], N[j][0], k) * h,
+      lerp(P[i][1], P[j][1], k) + lerp(B[i][1], B[j][1], k) * lat + lerp(N[i][1], N[j][1], k) * h,
+      lerp(P[i][2], P[j][2], k) + lerp(B[i][2], B[j][2], k) * lat + lerp(N[i][2], N[j][2], k) * h,
+    ];
+  }
+  function normal(s, v) {                      // upper-face normal, from the surface itself
+    const e = 0.004, s0 = Math.min(s, 1 - e), p = at(s0, v);
+    return V3.unit(V3.cross(V3.sub(at(s0 + e, v), p), V3.sub(at(s0, v + e), p)));
+  }
+  return {
+    at, normal, halfWidth, length,
+    pickArea: makeCdf(speed.map((v, i) => v * halfWidth(i / n) + 1e-6)),   // even grain density over the face
+    pickEdge: makeCdf(speed),                                               // even spacing along the margin
+  };
+}
+
+function scatterTube(scene, space, { spine, radius, grains, skin, steps = 40, anchorEvery = 0, fuzz = null }) {
+  const rng = scene.rng, n = steps, P = [], T = [], U = [], W = [], weight = [];
+  for (let i = 0; i <= n; i++) P.push(spine(i / n));
+  const lean = V3.unit(V3.sub(P[n], P[0])), ref = Math.abs(lean[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+  let length = 0;
+  for (let i = 0; i <= n; i++) {
+    const lo = Math.max(0, i - 1), hi = Math.min(n, i + 1), d = V3.sub(P[hi], P[lo]);
+    const t = V3.unit(d), u = V3.unit(V3.cross(ref, t));
+    T.push(t); U.push(u); W.push(V3.cross(t, u));
+    weight.push(V3.len(d) * n / (hi - lo) * radius(i / n, 0) + 1e-6);
+    if (i) length += V3.len(V3.sub(P[i], P[i - 1]));
+  }
+  const pick = makeCdf(weight);
+  const count = Math.round(grains * CONFIG.density);
+  for (let g = 0; g < count; g++) {
+    const t = pick(rng.next()), phi = rng.range(0, TAU), f = t * n, i = Math.min(n - 1, f | 0), j = i + 1, k = f - i;
+    const cp = Math.cos(phi), sp = Math.sin(phi), r = radius(t, phi);
+    const dir = V3.unit([lerp(U[i][0], U[j][0], k) * cp + lerp(W[i][0], W[j][0], k) * sp,
+                         lerp(U[i][1], U[j][1], k) * cp + lerp(W[i][1], W[j][1], k) * sp,
+                         lerp(U[i][2], U[j][2], k) * cp + lerp(W[i][2], W[j][2], k) * sp]);
+    const centre = V3.mix(P[i], P[j], k);
+    const slope = (radius(Math.min(1, t + 0.01), phi) - radius(Math.max(0, t - 0.01), phi)) / (0.02 * length);
+    const nrm = V3.unit(V3.along(dir, T[i], -slope));
+    const where = space.point(V3.along(centre, dir, r)), tone = grainTone(rng), col = V3.scale(skin(t, phi), tone);
+    scene.grains.put(where, space.vector(nrm), col, V3.scale(col, 0.78), rng.next(), grainSize(rng));
+    if (anchorEvery && g % anchorEvery === 0) scene.anchors.push(where);
+    if (fuzz && CONFIG.parts.fringe && g % fuzz.every === 0) {
+      const tipward = rng.range(-0.3, 0.6);
+      const reach = V3.scale(V3.unit([nrm[0] + T[i][0] * tipward + rng.range(-0.4, 0.4),
+                                      nrm[1] + T[i][1] * tipward + rng.range(-0.4, 0.4),
+                                      nrm[2] + T[i][2] * tipward + rng.range(-0.4, 0.4)]), fuzz.reach * rng.range(0.4, 1.2));
+      const seed = rng.next(), rv = space.vector(reach);
+      scene.fringe.put(where, rv, fuzz.root, fuzz.tip, seed, 0);
+      scene.fringe.put(where, rv, fuzz.root, fuzz.tip, seed, 1);
+    }
+  }
+}
+
+function scatterPod(scene, space, { centre, long, a, b, grains, skin }) {      // an ellipsoid: anthers, stigma lobes
+  const rng = scene.rng, A = V3.unit(long), ref = Math.abs(A[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+  const Bv = V3.unit(V3.cross(A, ref)), Cv = V3.cross(A, Bv);
+  const count = Math.round(grains * CONFIG.density);
+  for (let g = 0; g < count; g++) {
+    const ux = rng.range(-1, 1), th = rng.range(0, TAU), r = Math.sqrt(1 - ux * ux), uy = r * Math.cos(th), uz = r * Math.sin(th);
+    const p = [0, 1, 2].map(k => centre[k] + A[k] * ux * a + Bv[k] * uy * b + Cv[k] * uz * b);
+    const nrm = V3.unit([0, 1, 2].map(k => A[k] * ux / a + Bv[k] * uy / b + Cv[k] * uz / b));
+    const col = V3.scale(skin(ux, th), grainTone(rng));
+    scene.grains.put(space.point(p), space.vector(nrm), col, V3.scale(col, 0.7), rng.next(), grainSize(rng));
+  }
+}
+
+function scatterRibbon(scene, space, ribbon, skin, grains, anchorEvery) {
+  const rng = scene.rng, count = Math.round(grains * CONFIG.density);
+  for (let g = 0; g < count; g++) {
+    const s = ribbon.pickArea(rng.next()), v = rng.range(-1, 1);
+    const where = space.point(ribbon.at(s, v)), tone = grainTone(rng), ink = skin(s, v);
+    scene.grains.put(where, space.vector(ribbon.normal(s, v)), V3.scale(ink.front, tone), V3.scale(ink.back, tone), rng.next(), grainSize(rng));
+    if (anchorEvery && g % anchorEvery === 0) scene.anchors.push(where);
+  }
+}
+
+function growFringe(scene, space, ribbon, { hairs, reach, root, tip }) {       // fine hairs along both margins
+  if (!CONFIG.parts.fringe) return;
+  const rng = scene.rng, count = Math.round(hairs * CONFIG.density);
+  for (let h = 0; h < count; h++) {
+    const s = Math.max(0.05, ribbon.pickEdge(rng.next())), edgeSide = rng.sign();
+    const edge = ribbon.at(s, edgeSide), inside = ribbon.at(s, edgeSide * 0.86), ahead = ribbon.at(Math.min(1, s + 0.03), edgeSide);
+    const out = V3.unit(V3.sub(edge, inside)), fwd = V3.unit(V3.sub(ahead, edge)), drift = rng.range(-0.25, 0.75);
+    const dir = V3.unit([out[0] + fwd[0] * drift + rng.range(-0.42, 0.42),
+                         out[1] + fwd[1] * drift + rng.range(-0.42, 0.42),
+                         out[2] + fwd[2] * drift + rng.range(-0.42, 0.42)]);
+    const len = reach * rng.range(0.35, 1.25) * (rng.next() < 0.07 ? 2.1 : 1);
+    const base = space.point(edge), rv = space.vector(V3.scale(dir, len)), seed = rng.next();
+    scene.fringe.put(base, rv, root, tip, seed, 0);
+    scene.fringe.put(base, rv, root, tip, seed, 1);
+  }
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   6. PARTS — one builder per piece of the plant. Each takes (scene, spec)
+      and only writes into the scene's stores.
+   ══════════════════════════════════════════════════════════════════════════ */
+const Parts = {};
+
+/* ---- tepals: the six "petals" of a lily ---- */
+const LOOKS = {
+  petal: rng => ({ recurve: rng.range(0.35, 0.95), funnel: rng.range(0.30, 0.37), offset: 0, sink: 0,
+                   width: rng.range(0.232, 0.266), sweep: rng.range(-0.11, 0.11), twist: rng.range(-0.6, 0.6),
+                   keelIn: 0.34, keelOut: rng.range(0.24, 0.44), ruffle: rng.range(0.20, 0.33), waves: rng.range(3.1, 4.6) }),
+  sepal: rng => ({ recurve: rng.range(0.50, 1.00), funnel: rng.range(0.28, 0.35), offset: 0.014, sink: 0.02,
+                   width: rng.range(0.176, 0.204), sweep: rng.range(-0.12, 0.12), twist: rng.range(-0.7, 0.7),
+                   keelIn: 0.30, keelOut: rng.range(0.28, 0.50), ruffle: rng.range(0.11, 0.20), waves: rng.range(2.6, 3.8) }),
+  spent: rng => ({ ctrl: [[0.02, 0], [0.14, 0.28], [rng.range(0.28, 0.48), 0.62], [rng.range(0.32, 0.72), 0.98]],
+                   width: rng.range(0.13, 0.17), sweep: rng.range(-0.22, 0.22), twist: rng.range(0.7, 1.6) * rng.sign(),
+                   keelIn: 0.5, keelOut: -0.55, ruffle: rng.range(0.30, 0.46), waves: rng.range(5.0, 8.0) }),
+};
+
+function tepalRibbon(L, azimuth, look, rng) {
+  const ca = Math.cos(azimuth), sa = Math.sin(azimuth);
+  const rc = look.recurve;
+  // Profile in (distance from axis, height along axis): a short funnel, a wide flare, a curled-back tip.
+  const ctrl = look.ctrl || [
+    [0.02 + look.offset, -look.sink], [0.09 + look.offset, look.funnel - look.sink],
+    [0.60 + 0.22 * rc, 0.50 + 0.05 * rc], [0.99, 0.30 - 0.27 * rc],
+  ];
+  let run = 0, prev = bezier(ctrl, 0);
+  for (let i = 1; i <= 48; i++) { const q = bezier(ctrl, i / 48); run += Math.hypot(q[0] - prev[0], q[1] - prev[1]); prev = q; }
+  const k = L / run;                                             // make the arc exactly L long
+  const spine = s => {
+    const q = bezier(ctrl, s), r = q[0] * k, lateral = look.sweep * L * s * s;
+    return [ca * r - sa * lateral, sa * r + ca * lateral, q[1] * k];
+  };
+  const shape = s => Math.pow(s, 0.70) * Math.pow(1 - s, 0.80), peak = shape(0.70 / 1.50);
+  const halfWidth = s => look.width * L * (0.045 * (1 - s) + shape(s) / peak);
+  const phase = [rng.range(0, TAU), rng.range(0, TAU), rng.range(0, TAU), rng.range(0, TAU)];
+  const relief = (s, v, w) => {
+    const a = Math.abs(v), e = v < 0 ? 0 : 2;
+    const keel = lerp(look.keelIn, -look.keelOut, ramp(0.08, 0.55, s));          // cupped at the throat, rolled back further out
+    const furrow = -0.10 * Math.exp(-(v * v) / 0.03) * ramp(0.02, 0.2, s) * (1 - 0.6 * ramp(0.6, 1, s));
+    const env = ramp(0.10, 0.48, s) * (1 - 0.35 * ramp(0.86, 1, s));
+    const wave = Math.sin(TAU * look.waves * s + phase[e]) + 0.45 * Math.sin(TAU * look.waves * 2.6 * s + phase[e + 1]);
+    return w * (keel * v * v + furrow + look.ruffle * a * a * Math.sqrt(a) * env * wave);
+  };
+  return makeRibbon({ spine, side: [-sa, ca, 0], halfWidth, relief, twist: s => look.twist * s * s });
+}
+
+function bloomSkin(ribbon, L, rng) {
+  const pal = CONFIG.palette, salt = (rng.next() * 1e6) | 0, wobble = rng.range(0, TAU), cell = 0.05 * L;
+  const grid = rng.range(0, TAU), gridCos = Math.cos(grid), gridSin = Math.sin(grid);
+  return (s, v) => {
+    const a = Math.abs(v);
+    let c = V3.mix(pal.heart, pal.flush, ramp(0.12, 0.68, a));
+    c = V3.mix(c, pal.blush, ramp(0.50, 0.82, a) * 0.85);
+    const rim = 0.80 + 0.05 * Math.sin(s * 21 + wobble);                          // the white margin wanders a little
+    c = V3.mix(c, pal.margin, Math.max(ramp(rim - 0.12, rim + 0.16, a), 0.55 * ramp(0.90, 1, s)));
+    c = V3.mix(c, pal.rib, 0.60 * Math.exp(-(a * a) / 0.008) * ramp(0.25, 0.40, s) * (1 - ramp(0.75, 0.95, s)));
+    const star = 0.60 * (1 - s / 0.52);                                           // chartreuse star in the throat
+    if (star > 0) c = V3.mix(c, pal.throat, 0.95 * (1 - ramp(star * 0.45, star + 0.03, a)) * (1 - ramp(0.34, 0.52, s)));
+    c = V3.mix(c, pal.throatDeep, 0.8 * (1 - ramp(0, 0.13, s)));
+    if (CONFIG.parts.freckles) {
+      const density = ramp(0.07, 0.17, s) * (1 - ramp(0.50, 0.76, s)) * (1 - ramp(0.50, 0.84, a));
+      if (density > 0.02) {
+        const x0 = s * ribbon.length / cell, y0 = v * ribbon.halfWidth(s) / cell;
+        const x = x0 * gridCos - y0 * gridSin, y = x0 * gridSin + y0 * gridCos, ci = Math.floor(x), cj = Math.floor(y);
+        spots: for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) {
+          if (cellRand(i, j, salt) > density * 0.62) continue;
+          const dx = x - i - cellRand(i, j, salt + 1), dy = y - j - cellRand(i, j, salt + 2), size = cellRand(i, j, salt + 3);
+          const r = 0.17 + 0.25 * size * size;
+          if (dx * dx + dy * dy < r * r) { c = V3.mix(c, pal.freckle, 0.88); break spots; }
+        }
+      }
+    }
+    let b = V3.mix(pal.backBody, pal.backRib, 0.8 * Math.exp(-(a * a) / 0.07) * (1 - 0.5 * ramp(0.6, 1, s)));
+    b = V3.mix(b, pal.margin, 0.75 * ramp(0.72, 1, a));
+    b = V3.mix(b, pal.throatDeep, 0.7 * (1 - ramp(0, 0.2, s)));
+    const hollow = 0.5 + 0.5 * ramp(0, 0.3, s);                                   // the throat sits in its own shade
+    return { front: V3.scale(c, hollow), back: V3.scale(b, 0.75 + 0.25 * ramp(0, 0.3, s)) };
+  };
+}
+
+function spentSkin(rng) {
+  const pal = CONFIG.palette, drift = rng.range(0, TAU);
+  return (s, v) => {
+    const a = Math.abs(v);
+    let c = V3.mix(pal.fadedCore, pal.fadedBody, sat(0.9 * ramp(0.10, 0.65, a) + 0.22 * s + 0.14 * Math.sin(s * 11 + v * 4 + drift)));
+    c = V3.mix(c, pal.fadedEdge, 0.7 * ramp(0.82, 1, a));
+    c = V3.mix(c, pal.fadedTip, 0.6 * ramp(0.78, 1, s));
+    const hollow = 0.6 + 0.4 * ramp(0, 0.3, s);
+    return { front: V3.scale(c, hollow), back: V3.scale(V3.mix(c, pal.fadedCore, 0.35), hollow) };
+  };
+}
+
+Parts.blooms = (scene, spec) => {
+  const rng = scene.rng, pal = CONFIG.palette, L = spec.size, space = makeSpace(spec.at, spec.facing), turn = rng.range(0, TAU);
+  for (let whorl = 0; whorl < 2; whorl++) for (let k = 0; k < 3; k++) {
+    const azimuth = turn + k * TAU / 3 + whorl * TAU / 6 + rng.range(-0.10, 0.10);
+    const size = L * rng.range(0.92, 1.05);
+    const ribbon = tepalRibbon(size, azimuth, whorl ? LOOKS.petal(rng) : LOOKS.sepal(rng), rng);
+    const fill = (size / 1.15) * (size / 1.15);                  // grains follow area, so big blooms stay solid
+    scatterRibbon(scene, space, ribbon, bloomSkin(ribbon, size, rng), Math.round((whorl ? 17000 : 13000) * fill), 16);
+    growFringe(scene, space, ribbon, { hairs: 740, reach: 0.068 * L, root: pal.hairRoot, tip: pal.hairTip });
+  }
+  if (CONFIG.parts.stamens) Parts.stamens(scene, { space, size: L });
+};
+
+Parts.fadedBloom = (scene, spec) => {
+  const rng = scene.rng, pal = CONFIG.palette, L = spec.size, space = makeSpace(spec.at, spec.facing), turn = rng.range(0, TAU);
+  for (let k = 0; k < 6; k++) {
+    const ribbon = tepalRibbon(L * rng.range(0.85, 1.05), turn + k * TAU / 6 + rng.range(-0.2, 0.2), LOOKS.spent(rng), rng);
+    scatterRibbon(scene, space, ribbon, spentSkin(rng), Math.round(9000 * L * L), 13);
+    growFringe(scene, space, ribbon, { hairs: 380, reach: 0.05 * L, root: pal.hairFadedRoot, tip: pal.hairFadedTip });
+  }
+};
+
+/* ---- stamens and pistil ---- */
+Parts.stamens = (scene, { space, size: L }) => {
+  const rng = scene.rng, pal = CONFIG.palette, sky = space.skyward, spin = rng.range(0, TAU);
+  for (let k = 0; k < 6; k++) {
+    const az = spin + k * TAU / 6 + rng.range(-0.22, 0.22), out = [Math.cos(az), Math.sin(az), 0];
+    const reach = L * rng.range(0.56, 0.69), spread = L * rng.range(0.20, 0.34), lift = 0.10 * L;   // tips lean toward the sky
+    const tip = [out[0] * spread + sky[0] * lift, out[1] * spread + sky[1] * lift, reach];
+    const ctrl = [[out[0] * 0.015 * L, out[1] * 0.015 * L, 0.03 * L], [out[0] * 0.05 * L, out[1] * 0.05 * L, reach * 0.62], tip];
+    scatterTube(scene, space, { spine: t => bezier(ctrl, t), radius: () => 0.0085 * L, grains: 430, steps: 24,
+                                skin: t => V3.mix(pal.filamentLow, pal.filamentHigh, t) });
+    const shaft = V3.unit(V3.sub(tip, bezier(ctrl, 0.94)));
+    const across = V3.cross(shaft, out);                         // anthers balance crosswise on the filament tip
+    const long = [across[0] + shaft[0] * rng.range(-0.45, 0.45) + out[0] * rng.range(-0.3, 0.3),
+                  across[1] + shaft[1] * rng.range(-0.45, 0.45) + out[1] * rng.range(-0.3, 0.3),
+                  across[2] + shaft[2] * rng.range(-0.45, 0.45)];
+    scatterPod(scene, space, { centre: tip, long, a: 0.082 * L, b: 0.021 * L, grains: 430,
+                               skin: () => V3.mix(pal.pollenDark, pal.pollenBright, rng.next()) });
+  }
+  const top = [sky[0] * 0.17 * L + rng.range(-0.04, 0.04) * L, sky[1] * 0.17 * L + rng.range(-0.04, 0.04) * L, 0.84 * L];
+  const style = [[0, 0, 0.02 * L], [0, 0, 0.52 * L], top];
+  scatterTube(scene, space, { spine: t => bezier(style, t), radius: () => 0.0115 * L, grains: 520, steps: 24,
+                              skin: t => V3.mix(pal.styleLow, pal.styleHigh, t) });
+  const aim = V3.unit(V3.sub(top, bezier(style, 0.94))), ref = Math.abs(aim[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+  const e1 = V3.unit(V3.cross(aim, ref)), e2 = V3.cross(aim, e1), start = rng.range(0, TAU);
+  for (let j = 0; j < 3; j++) {                                  // three-lobed stigma
+    const th = start + j * TAU / 3, c = Math.cos(th) * 0.017 * L, s = Math.sin(th) * 0.017 * L;
+    const centre = [top[0] + e1[0] * c + e2[0] * s, top[1] + e1[1] * c + e2[1] * s, top[2] + e1[2] * c + e2[2] * s];
+    scatterPod(scene, space, { centre, long: aim, a: 0.021 * L, b: 0.021 * L, grains: 120, skin: () => pal.stigma });
+  }
+};
+
+/* ---- buds ---- */
+Parts.buds = (scene, spec) => {
+  const rng = scene.rng, pal = CONFIG.palette, L = spec.size, space = makeSpace(spec.at, spec.facing);
+  const lean = [rng.range(-0.10, 0.10) * L, rng.range(-0.10, 0.10) * L], phase = rng.range(0, TAU), spiral = rng.range(-0.5, 0.5);
+  const shape = t => Math.pow(t, 0.60) * Math.pow(1 - t, 0.50), peak = shape(0.60 / 1.10);
+  const girth = 0.168 * L, ripe = spec.ripeness || 0;
+  const lobes = (t, phi) => Math.cos(3 * (phi + spiral * t) + phase);
+  scatterTube(scene, space, {
+    spine: t => [lean[0] * t * t, lean[1] * t * t, L * t],
+    radius: (t, phi) => girth * (0.11 * (1 - t) + shape(t) / peak) * (1 + 0.085 * lobes(t, phi)),
+    grains: Math.round(9500 * L), steps: 48, anchorEvery: 13,
+    skin: (t, phi) => {
+      let c = V3.mix(pal.budGreen, pal.budGold, ramp(0.08, 0.60, t));
+      c = V3.mix(c, pal.budBlush, ripe * ramp(0.35, 0.95, t) * 0.8);
+      return lobes(t, phi) < -0.80 ? V3.mix(c, pal.budSeam, 0.55) : c;        // seams where the tepals meet
+    },
+    fuzz: { every: 24, reach: 0.045 * L, root: pal.hairFadedRoot, tip: pal.hairFadedTip },
+  });
+};
+
+/* ---- leaves ---- */
+Parts.leaves = (scene, spec) => {
+  const rng = scene.rng, pal = CONFIG.palette, L = spec.size, from = spec.at, dir = V3.unit(spec.toward);
+  const sag = spec.droop * L, swerve = rng.range(-0.12, 0.12) * L;
+  const side0 = V3.unit(V3.cross([0, 1, 0], dir)), up0 = V3.cross(dir, side0);
+  const cr = Math.cos(spec.roll || 0), sr = Math.sin(spec.roll || 0);
+  const side = [side0[0] * cr + up0[0] * sr, side0[1] * cr + up0[1] * sr, side0[2] * cr + up0[2] * sr];
+  const path = [from, V3.along(from, dir, L * 0.38),
+    [from[0] + dir[0] * L * 0.74 + side0[0] * swerve * 0.5, from[1] + dir[1] * L * 0.74 - sag * 0.12, from[2] + dir[2] * L * 0.74 + side0[2] * swerve * 0.5],
+    [from[0] + dir[0] * L * 0.98 + side0[0] * swerve, from[1] + dir[1] * L * 0.98 - sag * 0.55, from[2] + dir[2] * L * 0.98 + side0[2] * swerve]];
+  const shape = s => Math.pow(s, 0.50) * Math.pow(1 - s, 0.90), peak = shape(0.50 / 1.40), wave = rng.range(0, TAU), curl = rng.range(-0.5, 0.5);
+  const ribbon = makeRibbon({
+    spine: s => bezier(path, s), side,
+    halfWidth: s => 0.155 * L * (0.04 * (1 - s) + shape(s) / peak),
+    relief: (s, v, w) => w * (0.40 * v * v - 0.07 * Math.exp(-(v * v) / 0.012) + 0.07 * Math.sin(TAU * 2.2 * s + wave) * v * v),
+    twist: s => curl * s,
+  });
+  const skin = (s, v) => {
+    const a = Math.abs(v), vein = Math.pow(0.5 + 0.5 * Math.cos(v * Math.PI * 9), 6);
+    let c = V3.mix(pal.leafDeep, pal.leafMid, 0.25 + 0.45 * s);
+    c = V3.mix(c, pal.leafVein, 0.30 * vein + 0.75 * Math.exp(-(a * a) / 0.004));
+    return { front: c, back: V3.mix(pal.leafBack, pal.leafVein, 0.5 * Math.exp(-(a * a) / 0.006)) };
+  };
+  scatterRibbon(scene, WORLD, ribbon, skin, Math.round(8200 * L * L), 0);
+  growFringe(scene, WORLD, ribbon, { hairs: 150, reach: 0.035 * L, root: pal.hairLeafRoot, tip: pal.hairLeafTip });
+};
+
+/* ---- stems: the main stalk and the short pedicels that carry each flower ---- */
+Parts.stems = (scene, spec) => {
+  const pal = CONFIG.palette;
+  scatterTube(scene, WORLD, {
+    spine: t => bezier(spec.path, t), radius: t => lerp(spec.r0, spec.r1, t), grains: spec.grains, steps: 48,
+    anchorEvery: spec.anchorEvery || 0,
+    skin: t => (spec.tone === 'foot' ? pal.stemFoot : spec.tone === 'stalk' ? V3.mix(pal.stemFoot, pal.stem, ramp(0, 0.5, t)) : pal.stem),
+  });
+};
+
+/* ---- threads: fine silk strung level between the flowers, hanging just behind them ---- */
+Parts.threads = (scene, spec) => {
+  const rng = scene.rng, pal = CONFIG.palette, pts = scene.anchors, rows = new Map(), still = [0, 0, 0];
+  if (pts.length < 2) return;
+  for (const p of pts) { const key = Math.floor(p[1] / spec.slab); if (!rows.has(key)) rows.set(key, []); rows.get(key).push(p); }
+  for (const row of rows.values()) row.sort((a, b) => a[0] - b[0]);            // left to right along each level
+  const want = Math.round(spec.count * CONFIG.density);
+  for (let made = 0, tries = 0; made < want && tries < want * 40; tries++) {
+    const row = rows.get(Math.floor(pts[(rng.next() * pts.length) | 0][1] / spec.slab));
+    if (row.length < 2) continue;
+    const i = (rng.next() * (row.length - 1)) | 0;
+    const j = Math.min(row.length - 1, i + 1 + ((rng.next() * rng.next() * row.length) | 0));
+    const a = row[i], b = row[j], span = b[0] - a[0];
+    if (span < spec.minSpan || span > spec.maxSpan) continue;
+    const depth = Math.min(a[2], b[2]) - rng.range(0.22, 0.55), col = V3.scale(pal.thread, rng.range(0.3, 1));
+    scene.threads.put([a[0], a[1], depth], still, col, col, rng.next(), 0);
+    scene.threads.put([b[0], b[1], depth], still, col, col, rng.next(), 0);
+    made++;
+  }
+};
+
+/* ══════════════════════════════════════════════════════════════════════════
+   7. SCENE — walks the BOUQUET list. A part that is switched off or throws
+      is skipped, and everything else still grows.
+   ══════════════════════════════════════════════════════════════════════════ */
+function growScene() {
+  const scene = { rng: makeRng(CONFIG.seed), grains: makeStore(), fringe: makeStore(), threads: makeStore(), anchors: [], skipped: [] };
+  for (const spec of BOUQUET) {
+    if (!CONFIG.parts[spec.part]) continue;
+    try {
+      const entry = Object.assign({}, spec);
+      if (spec.part === 'leaves') entry.at = bezier(spec.stem || STALK, spec.stalkT);        // leaves sit on a stem
+      else if (spec.stalkT !== undefined && CONFIG.parts.stems) {              // grow the pedicel that reaches this flower
+        const start = bezier(STALK, spec.stalkT), elbow = V3.along(spec.at, V3.unit(spec.facing), -0.55);
+        const mid = V3.mix(start, elbow, 0.5); mid[1] += 0.12;
+        Parts.stems(scene, { path: [start, mid, elbow, spec.at], r0: 0.027, r1: 0.024, grains: 2600 });
+      }
+      Parts[spec.part](scene, entry);
+    } catch (err) {
+      scene.skipped.push(spec.part);
+      console.error('Skipped "' + spec.part + '":', err);
+    }
+  }
+  return scene;
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   8. RENDERER — three passes: opaque grains, then translucent threads and
+      fringe drawn as lines.
+   ══════════════════════════════════════════════════════════════════════════ */
+const VERTEX_SHADER = `
+attribute vec3 aPos, aDir, aColA, aColB;
+attribute vec2 aAux;
+uniform mat3 uTurn;
+uniform vec3 uLight;
+uniform float uTime, uFocal, uAspect, uCam, uLookY, uGrain, uOpacity, uPush, uKind, uBreeze;
+varying vec4 vTint;
+
+vec3 breeze(vec3 p, float t) {
+  float lift = smoothstep(-3.2, 1.6, p.y);                       // the stalk is rooted; the top moves most
+  float gust = 0.6 * sin(t * 0.31) + 0.4 * sin(t * 0.53 + 1.3);
+  vec3 sway = vec3(0.075 * gust, 0.0, 0.05 * cos(t * 0.27 + 0.6)) * lift * lift;
+  vec3 swell = 0.030 * vec3(sin(dot(p, vec3(0.7, 1.9, 1.1)) + t * 0.61),
+                            sin(dot(p, vec3(2.1, 0.4, 1.6)) - t * 0.47),
+                            sin(dot(p, vec3(1.3, 1.5, 0.3)) + t * 0.39));
+  vec3 ripple = 0.008 * vec3(sin(dot(p, vec3(6.1, 3.3, 4.7)) + t * 1.15),
+                             sin(dot(p, vec3(4.2, 7.0, 2.9)) - t * 0.95),
+                             sin(dot(p, vec3(3.6, 5.2, 6.4)) + t * 1.05));
+  return sway + swell + ripple;
+}
+
+void main() {
+  float seed = aAux.x;
+  vec3 p = aPos + uBreeze * breeze(aPos, uTime);
+  vec3 tint;
+  float alpha = uOpacity, size = 1.0;
+  if (uKind < 0.5) {                                             // grains: lit from the side they show the eye
+    p += uBreeze * 0.003 * vec3(sin(uTime * 2.1 + seed * 83.0), cos(uTime * 2.6 + seed * 61.0), sin(uTime * 1.8 + seed * 47.0));
+    vec3 n = normalize(uTurn * aDir);
+    float facing = dot(n, normalize(vec3(0.0, uLookY, uCam) - uTurn * p));
+    tint = facing < 0.0 ? aColB : aColA;
+    n = facing < 0.0 ? -n : n;
+    tint *= 0.42 + 0.74 * max((dot(n, uLight) + 0.25) / 1.25, 0.0);   // wrapped light keeps pale margins bright
+    size = aAux.y;
+  } else if (uKind < 1.5) {                                      // fringe: the tip end of each hair waves
+    float tip = aAux.y;
+    vec3 reach = aDir * (1.0 + 0.30 * uBreeze * sin(uTime * 1.25 + seed * 37.0));
+    reach += length(aDir) * 0.32 * uBreeze * vec3(sin(uTime * 1.9 + seed * 53.0), cos(uTime * 1.5 + seed * 43.0), sin(uTime * 1.1 + seed * 31.0));
+    p += tip * reach;
+    tint = mix(aColA, aColB, tip);
+    alpha *= 1.0 - 0.5 * tip;
+  } else {                                                       // threads: a slow glimmer
+    tint = aColA;
+    alpha *= 0.70 + 0.30 * sin(uTime * 0.7 + seed * 29.0);
+  }
+  vec3 q = uTurn * p;
+  q.y -= uLookY;
+  float w = uCam - q.z;
+  float haze = mix(1.0, 0.72, smoothstep(0.0, 1.8, -q.z));       // what sits further back is dimmer
+  vTint = vec4(min(tint * haze, 1.0), alpha);
+  gl_Position = vec4(q.x * uFocal / uAspect, q.y * uFocal, (-q.z * 0.14 - uPush) * w, w);
+  gl_PointSize = uGrain * size * uCam / w;
+}`;
+
+const FRAGMENT_SHADER = `
+precision mediump float;
+uniform float uRound;
+varying vec4 vTint;
+void main() {
+  if (uRound > 0.5) { vec2 d = gl_PointCoord - 0.5; if (dot(d, d) > 0.25) discard; }
+  gl_FragColor = vTint;
+}`;
+
+function makeRenderer(canvas) {
+  const gl = canvas.getContext('webgl', { antialias: true, alpha: false, powerPreference: 'high-performance' });
+  if (!gl) return null;
+  const compile = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source); gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    return shader;
+  };
+  const program = gl.createProgram();
+  gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX_SHADER));
+  gl.attachShader(program, compile(gl.FRAGMENT_SHADER, FRAGMENT_SHADER));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+
+  const attribs = [['aPos', 3, 0], ['aDir', 3, 12], ['aColA', 3, 24], ['aColB', 3, 36], ['aAux', 2, 48]]
+    .map(([name, size, offset]) => ({ loc: gl.getAttribLocation(program, name), size, offset }));
+  const U = {};
+  for (const name of ['uTurn', 'uLight', 'uTime', 'uFocal', 'uAspect', 'uCam', 'uLookY', 'uGrain', 'uOpacity', 'uPush', 'uKind', 'uBreeze', 'uRound'])
+    U[name] = gl.getUniformLocation(program, name);
+  const layers = {};
+
+  function load(name, store) {
+    const buffer = (layers[name] && layers[name].buffer) || gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, store.view(), gl.STATIC_DRAW);
+    layers[name] = { buffer, count: store.count };
+  }
+  function use(name) {
+    const layer = layers[name];
+    if (!layer || !layer.count || !CONFIG.layers[name]) return 0;
+    gl.bindBuffer(gl.ARRAY_BUFFER, layer.buffer);
+    for (const a of attribs) {
+      if (a.loc < 0) continue;
+      gl.enableVertexAttribArray(a.loc);
+      gl.vertexAttribPointer(a.loc, a.size, gl.FLOAT, false, STRIDE * 4, a.offset);
+    }
+    return layer.count;
+  }
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+  }
+  function draw(time, yaw, pitch, breeze) {
+    const cam = CONFIG.camera, aspect = canvas.width / canvas.height;
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cx = Math.cos(pitch), sx = Math.sin(pitch);
+    gl.depthMask(true);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+    gl.uniformMatrix3fv(U.uTurn, false, [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy]);   // pitch · yaw
+    gl.uniform3fv(U.uLight, V3.unit(CONFIG.light));
+    gl.uniform1f(U.uTime, time);
+    gl.uniform1f(U.uAspect, aspect);
+    gl.uniform1f(U.uCam, cam.distance);
+    gl.uniform1f(U.uLookY, cam.lookY);
+    gl.uniform1f(U.uFocal, cam.distance / Math.max(cam.halfHeight, cam.fitWidth / aspect));
+    gl.uniform1f(U.uGrain, Math.max(1.5, Math.min(canvas.height, canvas.width * 1.15) / 900 * CONFIG.grainSize));
+    gl.uniform1f(U.uBreeze, breeze);
+
+    let count = use('grains');
+    if (count) {
+      gl.disable(gl.BLEND);
+      gl.uniform1f(U.uKind, 0); gl.uniform1f(U.uRound, 1); gl.uniform1f(U.uOpacity, 1); gl.uniform1f(U.uPush, 0);
+      gl.drawArrays(gl.POINTS, 0, count);
+    }
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    gl.uniform1f(U.uRound, 0);
+    if ((count = use('threads'))) {
+      gl.uniform1f(U.uKind, 2); gl.uniform1f(U.uOpacity, 0.2); gl.uniform1f(U.uPush, 0);
+      gl.drawArrays(gl.LINES, 0, count);
+    }
+    if ((count = use('fringe'))) {
+      gl.uniform1f(U.uKind, 1); gl.uniform1f(U.uOpacity, 0.72); gl.uniform1f(U.uPush, 0.004);
+      gl.drawArrays(gl.LINES, 0, count);
+    }
+  }
+  return { load, resize, draw };
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   9. STAGE — grows the scene, listens for the pointer, and runs the loop.
+   ══════════════════════════════════════════════════════════════════════════ */
+(function stage() {
+  const canvas = document.getElementById('stage'), caption = document.getElementById('caption');
+  let renderer = null;
+  try { renderer = makeRenderer(canvas); } catch (err) { console.error(err); }
+  if (!renderer) { document.getElementById('fallback').hidden = false; caption.hidden = true; return; }
+
+  function grow() {
+    const started = performance.now(), scene = growScene();
+    renderer.load('grains', scene.grains); renderer.load('fringe', scene.fringe); renderer.load('threads', scene.threads);
+    window.__lilyStats = { grains: scene.grains.count, hairs: scene.fringe.count / 2, threads: scene.threads.count / 2,
+                           skipped: scene.skipped, buildMs: Math.round(performance.now() - started) };
+  }
+  grow();
+  window.Lily = { CONFIG, BOUQUET, regrow: grow };               // change a switch in the console, then call Lily.regrow()
+
+  const calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const aim = { x: 0, y: 0, tx: 0, ty: 0 };
+  let paused = false, clock = 0, last = performance.now();
+  addEventListener('pointermove', e => { aim.tx = e.clientX / innerWidth * 2 - 1; aim.ty = e.clientY / innerHeight * 2 - 1; });
+  addEventListener('keydown', e => { if (e.code === 'Space') { paused = !paused; e.preventDefault(); } });
+  addEventListener('resize', renderer.resize);
+  renderer.resize();
+  setTimeout(() => caption.classList.add('is-quiet'), 6000);
+
+  function tick(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (!paused) clock += dt;
+    aim.x += (aim.tx - aim.x) * 0.05; aim.y += (aim.ty - aim.y) * 0.05;
+    const m = CONFIG.motion, ease = calm ? 0.25 : 1;
+    const yaw = Math.sin(clock * 0.21) * 0.11 * m.autoTurn * ease + aim.x * 0.30 * m.pointerTurn;
+    const pitch = Math.sin(clock * 0.16 + 1.1) * 0.04 * m.autoTurn * ease + aim.y * 0.17 * m.pointerTurn;
+    renderer.resize();
+    renderer.draw(clock, yaw, pitch, m.breeze * ease);
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
