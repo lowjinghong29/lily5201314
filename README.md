@@ -2,6 +2,8 @@
 
 *A flower to your love one.*
 
+**See it live:** https://lowjinghong29.github.io/lily5201314/
+
 A bouquet of pink stargazer lilies drawn in the browser as roughly 557,000 glowing grains. The petals carry white fringe hairs and maroon freckles, fine threads hang behind the blooms, and the whole bouquet sways slowly and turns with your pointer.
 
 ![Three open stargazer lilies, two buds and a faded bloom drawn as a cloud of grains on a black background](preview.jpg)
@@ -10,8 +12,9 @@ It is one self-contained file, `index.html`. There is no build step, no library 
 
 ## Quick start
 
-1. Download `index.html`, or clone this repository.
-2. Open the file in any modern browser with WebGL turned on.
+Open the [live page](https://lowjinghong29.github.io/lily5201314/) in any modern browser with WebGL turned on.
+
+To run it yourself, download `index.html` (or clone this repository) and open the file in a browser.
 
 | Action | Result |
 | --- | --- |
